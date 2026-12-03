@@ -23,6 +23,11 @@ fi
 docker run -d \
 	--name acidchess \
 	--restart unless-stopped \
+	--cap-drop ALL \
+	--security-opt no-new-privileges \
+	--read-only \
+	--tmpfs /tmp \
+	--tmpfs /home/app:uid=10102,gid=10102 \
 	-p 127.0.0.1:20001:20001 \
 	-v acidchess_data:/data \
 	"$@" \

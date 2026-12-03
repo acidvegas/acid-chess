@@ -28,7 +28,7 @@ ENV ACIDCHESS_DATA_DIR=/data
 ENV ACIDCHESS_ENGINE=/engines/fairy-stockfish
 ENV PYTHONUNBUFFERED=1
 # Run as an unprivileged user that owns only the data directory
-RUN adduser -D -u 10001 app && mkdir -p /data && chown app:app /data
+RUN adduser -D -u 10102 app && mkdir -p /data && chown app:app /data
 
 EXPOSE 20001
 
