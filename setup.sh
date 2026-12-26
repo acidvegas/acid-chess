@@ -26,6 +26,7 @@ docker run -d \
 	--cap-drop ALL \
 	--security-opt no-new-privileges \
 	--memory 256m \
+	--cpus 2 \
 	--pids-limit 128 \
 	--read-only \
 	--tmpfs /tmp \
