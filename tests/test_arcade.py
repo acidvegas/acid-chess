@@ -232,6 +232,35 @@ class TestArcade(unittest.TestCase):
 		self.assertEqual(self.call('/user/1001')['user']['recent'][0]['black'], 'deleted')
 
 
+	def test_lookup_without_lock(self):
+		'''Accounts are looked up once per request and before ROOMS_LOCK is taken, so a slow acid-arcade-db can't hold up other games.'''
+
+		held = []
+
+		def session(token: str) -> dict:
+			def check():
+				free = server.ROOMS_LOCK.acquire(timeout=1)
+				held.append(not free)
+				if free:
+					server.ROOMS_LOCK.release()
+
+			other = threading.Thread(target=check)
+			other.start()
+			other.join()
+			return ACCOUNTS.get(token)
+
+		with mock.patch.object(arcade, 'session', side_effect=session):
+			room = self.call('/create', {}, 'tok-ann')
+			self.call('/join', {'room_id': room['room_id']}, 'tok-ben')
+			self.call('/active', {}, 'tok-ann')
+			self.call('/quickplay', {}, 'tok-ann')
+		self.assertEqual(held, [False] * 4)
+		with mock.patch.object(arcade, 'session', side_effect=arcade.ArcadeDown('down')) as down:
+			self.call('/create', {}, 'tok-ann', 503)
+			self.assertEqual(down.call_count, 1)
+			self.call('/join', {'room_id': room['room_id'], 'watch': True}, 'tok-ann')
+
+
 	def test_mirror_name_swap(self):
 		'''A name taken over by another account parks the stale mirror row instead of failing.'''
 

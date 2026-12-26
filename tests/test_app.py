@@ -430,6 +430,66 @@ class TestApp(unittest.TestCase):
 		self.assertEqual((resp.status_code, resp.get_json()['error']), (503, 'server full, try again later'))
 
 
+	def test_bad_body(self):
+		'''A body that is not an object, or has the wrong type in a text field, is refused instead of crashing the route.'''
+
+		for path, body in (('/create', [1]), ('/create', {'tc': [1]}), ('/join', {'room_id': 5}), ('/move', {'uci': {}}), ('/auth/login', {'username': {}})):
+			resp = self.client.post(path, json=body)
+			self.assertEqual((resp.status_code, resp.get_json()['error']), (400, 'bad request'), (path, body))
+		self.assertNotIn('error', self.call('/create', {'toggles': {'swaps': 5}}))
+
+
+	def test_finished_room_limit(self):
+		'''Opening and aborting rooms in a loop only ever keeps the newest few, and never drops an unfinished one.'''
+
+		first = self.call('/create', {})
+		for _ in range(server.MAX_IP_KEPT * 2):
+			room = self.call('/create', {})
+			self.assertNotIn('error', self.call('/abort', {'room_id': room['room_id'], 'player_token': room['player_token']}))
+		self.assertEqual(sum(1 for r in server.rooms.values() if r.get('creator_ip') == self.id()), server.MAX_IP_KEPT)
+		self.assertIn(first['room_id'], server.rooms)
+		self.assertIn(room['room_id'], server.rooms)
+
+
+	def test_head_stream(self):
+		'''A HEAD request for the event stream leaves no viewer behind.'''
+
+		rid = self.call('/create', {})['room_id']
+		for _ in range(3):
+			self.client.head(f'/events?room_id={rid}&watch=1').close()
+		self.assertNotIn(rid, server.SUBSCRIBERS)
+		self.assertEqual(server.rooms[rid]['spectators'], {})
+		self.assertNotIn(self.id(), server.STREAMS)
+
+
+	def test_ipv6_limits(self):
+		'''Addresses in one IPv6 /64 share their limits, the next /64 has its own.'''
+
+		def create(ip: str) -> int:
+			return self.client.post('/create', json={}, environ_base={'REMOTE_ADDR': ip}).status_code
+
+		for n in range(server.MAX_IP_ROOMS):
+			self.assertEqual(create(f'2001:db8:0:1::{n + 1}'), 200)
+		self.assertEqual(create('2001:db8:0:1:ffff::1'), 429)
+		self.assertEqual(create('2001:db8:0:2::1'), 200)
+		for ip, want in (('203.0.113.5', '203.0.113.5'), ('::ffff:203.0.113.5', '203.0.113.5')):
+			with server.app.test_request_context(environ_base={'REMOTE_ADDR': ip}):
+				self.assertEqual(auth.client_ip(), want)
+
+
+	def test_recon_fen(self):
+		'''The FEN a Reconnaissance Blind player gets says nothing about the enemy's double steps, castling rights or pawn moves.'''
+
+		a   = self.call('/create', {'mode': 'recon', 'color': 'w'})
+		rid = a['room_id']
+		t   = {'w': a['player_token'], 'b': self.call('/join', {'room_id': rid})['player_token']}
+		for color, uci, fen in (('w', 'e2e4', 'b kq - 0 1'), ('b', 'g8f6', 'w KQ - 0 2'), ('w', 'e1e2', 'b kq - 0 2')):
+			self.call('/sense', {'room_id': rid, 'player_token': t[color], 'square': None})
+			self.assertNotIn('error', self.call('/move', {'room_id': rid, 'player_token': t[color], 'uci': uci}))
+			s = self.call(f'/state?room_id={rid}', player_token=t['b' if color == 'w' else 'w'])
+			self.assertEqual(s['fen'].split(' ', 1)[1], fen)
+
+
 	def test_captcha_limits(self):
 		'''The captcha SVG has no text, the store keeps at most CAPTCHA_MAX, and one address gets 30 captchas a minute.'''
 

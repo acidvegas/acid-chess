@@ -2,6 +2,7 @@
 # acidchess - Developed by acidvegas in Python (https://github.com/acidvegas)
 # acidchess/auth.py
 
+import ipaddress
 import math
 import random
 import re
@@ -9,7 +10,7 @@ import secrets
 import threading
 import time
 
-from flask import request
+from flask import g, request
 
 import arcade
 from storage import DB_LOCK, db_connect, mirror_user
@@ -148,6 +149,18 @@ def captcha_verify(cid: str, answer: str) -> bool:
 	return str(answer).strip().upper() == rec[0]
 
 
+def client_ip() -> str:
+	'''Return the address per-IP limits count for the current request. IPv6 is cut to its /64, since one connection owns that whole range.'''
+
+	try:
+		ip = ipaddress.ip_address(request.remote_addr or '')
+	except ValueError:
+		return request.remote_addr
+	if ip.version == 4:
+		return str(ip)
+	return str(ip.ipv4_mapped or ipaddress.ip_network((ip, 64), strict=False).network_address)
+
+
 def create_session(user_id: int) -> str:
 	'''Create a login session and return its token.'''
 
@@ -171,7 +184,20 @@ def request_token() -> str:
 
 
 def request_user() -> tuple:
-	'''Return (user id, username) for the current request, or (None, None) for guests.'''
+	'''Return (user id, username) for the current request, or (None, None) for guests. The answer is kept for the rest of the request.'''
+
+	if 'user' not in g:
+		try:
+			g.user = session_user()
+		except (arcade.ArcadeDown, arcade.ArcadeError) as e:
+			g.user = e
+	if isinstance(g.user, Exception):
+		raise g.user
+	return g.user
+
+
+def session_user() -> tuple:
+	'''Look up the current request's session token, in acid-arcade-db if it is set up. Returns (user id, username), or (None, None).'''
 
 	token = request_token()
 	if not token:

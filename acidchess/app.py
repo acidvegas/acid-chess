@@ -23,7 +23,7 @@ import engine
 import fourgame
 import game as chess_game
 import toggles
-from auth import SEEN, USERNAME_RE, attempt, blocked, captcha_create, captcha_verify, create_session, delete_session, request_token, request_user
+from auth import SEEN, USERNAME_RE, attempt, blocked, captcha_create, captcha_verify, client_ip, create_session, delete_session, request_token, request_user
 from storage import DB_LOCK, db_connect, delete_room, delete_user, get_user, init_db, leaderboard, load_rooms, mirror_user, prune_sessions, rating_of, save_room, summary
 
 
@@ -37,6 +37,7 @@ SUBSCRIBERS       = {}
 SUBSCRIBERS_LOCK  = threading.Lock()
 STREAMS           = {} # ip -> open /events streams, guarded by SUBSCRIBERS_LOCK
 MAX_IP_ROOMS      = 5  # unfinished rooms one IP may have created
+MAX_IP_KEPT       = 10 # rooms kept per IP counting finished ones, the oldest finished are dropped past this
 MAX_IP_STREAMS    = 20 # concurrent /events streams per IP
 MISSES            = {} # ip -> times of recent lookups of room ids that don't exist
 MAX_IP_MISSES     = 30 # unknown room ids one IP may look up a minute, so private rooms can't be found by scanning
@@ -48,6 +49,7 @@ NAME_RE           = re.compile(r'[^A-Za-z0-9_\- ]')
 CHAT_RATE_WINDOW  = 1.0
 CHAT_RATE_MAX     = 2
 CHAT_TIMES        = {}
+TEXT_FIELDS       = ('action', 'captcha', 'captcha_id', 'color', 'mode', 'name', 'password', 'player_token', 'room_id', 'square', 'tc', 'text', 'uci', 'username') # request fields that must be text when sent
 BOT_THINKING      = set()
 PUBLIC_URL        = os.environ.get('ACIDCHESS_PUBLIC_URL', '').rstrip('/') # e.g. https://chess.acid.vegas, the one address crawlers and share cards use when the site answers on several
 DESCRIPTION       = 'Play chess online for free: quick play, 8 computer levels, Reconnaissance Blind, big boards, 4-player and 2v2, plus twists like king of the hill, three-check and drops. Open source, no install.'
@@ -232,14 +234,15 @@ def find_room(rid: str) -> dict:
 	'''Return the room with this id, or None. An IP that keeps asking for rooms that don't exist gets None for every room for a minute.'''
 
 	now    = time.time()
-	misses = [t for t in MISSES.get(request.remote_addr, []) if t > now - 60]
+	addr   = client_ip()
+	misses = [t for t in MISSES.get(addr, []) if t > now - 60]
 	if len(misses) >= MAX_IP_MISSES:
 		return None
 	room = rooms.get(rid)
 	if room is None:
 		for ip in [ip for ip, times in MISSES.items() if times[-1] <= now - 60]:
 			del MISSES[ip]
-		MISSES[request.remote_addr] = misses + [now]
+		MISSES[addr] = misses + [now]
 	return room
 
 
@@ -291,7 +294,7 @@ def make_room_id() -> str:
 	'''Return an unused room id.'''
 
 	while True:
-		rid = ''.join(random.choices(ROOM_ID_CHARS, k=ROOM_ID_LEN))
+		rid = ''.join(secrets.choice(ROOM_ID_CHARS) for _ in range(ROOM_ID_LEN))
 		if rid not in rooms:
 			return rid
 
@@ -336,7 +339,7 @@ def open_room(tc: str, public: bool, quick: bool, rated: bool, color: str, name:
 
 	rid  = make_room_id()
 	room = chess_game.new_room(rid, tc, public, quick, rated, bot, game_mode, options)
-	room['creator_ip'] = request.remote_addr
+	room['creator_ip'] = client_ip()
 	if color not in chess_game.seats(room):
 		color = random.choice(chess_game.seats(room))
 	token = secrets.token_urlsafe(16)
@@ -398,8 +401,14 @@ def room_refusal() -> tuple:
 		reap()
 		if len(rooms) >= MAX_ROOMS:
 			return api_error('server full, try again later', 503)
-	if sum(1 for r in rooms.values() if r.get('creator_ip') == request.remote_addr and not r['game']['result']) >= MAX_IP_ROOMS:
+	mine = [r for r in rooms.values() if r.get('creator_ip') == client_ip()]
+	done = sorted((r for r in mine if r['game']['result']), key=lambda r: r['last_activity'])
+	if len(mine) - len(done) >= MAX_IP_ROOMS:
 		return api_error(f'you already have {MAX_IP_ROOMS} open rooms, finish or leave one first', 429)
+	# Finished rooms wait an hour for a rematch, so without this one IP could fill the server by opening and aborting rooms
+	for room in done[:max(0, len(mine) - MAX_IP_KEPT + 1)]:
+		rooms.pop(room['id'])
+		delete_room(room['id'])
 	return None
 
 
@@ -410,6 +419,19 @@ def rooms_locked(fn):
 	def wrapper(*args, **kwargs):
 		with ROOMS_LOCK:
 			return fn(*args, **kwargs)
+	return wrapper
+
+
+def user_first(fn):
+	'''Look up the caller's account before a route takes ROOMS_LOCK, so a slow acid-arcade-db can't hold up every game. A failure is raised once the route asks for the user.'''
+
+	@functools.wraps(fn)
+	def wrapper(*args, **kwargs):
+		try:
+			request_user()
+		except (arcade.ArcadeDown, arcade.ArcadeError):
+			pass
+		return fn(*args, **kwargs)
 	return wrapper
 
 
@@ -478,6 +500,7 @@ def abort():
 
 
 @app.route('/active', methods=['POST'])
+@user_first
 @rooms_locked
 def active():
 	'''List the unfinished games the caller has a seat in: by account when signed in, and by the room tokens this browser kept.'''
@@ -517,9 +540,9 @@ def auth_captcha():
 
 	if arcade.enabled():
 		return jsonify(arcade.captcha())
-	if blocked('captcha', request.remote_addr):
+	if blocked('captcha', client_ip()):
 		return api_error('too many captchas, wait a minute', 429)
-	attempt('captcha', request.remote_addr)
+	attempt('captcha', client_ip())
 	return jsonify(captcha_create())
 
 
@@ -531,13 +554,13 @@ def auth_login():
 	if arcade.enabled():
 		return arcade_reply(arcade.login(data.get('username') or '', data.get('password') or '', request.remote_addr))
 	name = (data.get('username') or '').lower()
-	if blocked('account', name) or blocked('ip', request.remote_addr):
+	if blocked('account', name) or blocked('ip', client_ip()):
 		return api_error('too many failed logins, try again in 15 minutes', 429)
 	with db_connect() as c:
 		row = c.execute('SELECT id, username, password_hash FROM users WHERE username=?', (data.get('username') or '',)).fetchone()
 	if not row or not check_password_hash(row['password_hash'], data.get('password') or ''):
 		attempt('account', name)
-		attempt('ip', request.remote_addr)
+		attempt('ip', client_ip())
 		return api_error('wrong username or password', 401)
 	return jsonify({'token': create_session(row['id']), 'username': row['username'], 'user_id': row['id']})
 
@@ -604,6 +627,15 @@ def auth_sso():
 	return jsonify(reply)
 
 
+@app.before_request
+def check_body() -> tuple:
+	'''Refuse a JSON body that is not an object or has something other than text in a text field.'''
+
+	data = request.get_json(silent=True)
+	if data is not None and (not isinstance(data, dict) or any(not isinstance(data.get(k), (str, type(None))) for k in TEXT_FIELDS)):
+		return api_error('bad request')
+
+
 @app.route('/chat', methods=['POST'])
 @rooms_locked
 def chat():
@@ -650,6 +682,7 @@ def claim():
 
 
 @app.route('/create', methods=['POST'])
+@user_first
 @rooms_locked
 def create():
 	'''Create a room and take a seat in it.'''
@@ -724,7 +757,7 @@ def events():
 	with ROOMS_LOCK:
 		if not find_room(rid):
 			return Response('event: error\ndata: invalid_room\n\n', mimetype='text/event-stream', status=404)
-	ip    = request.remote_addr
+	ip    = client_ip()
 	q     = queue.Queue(maxsize=64)
 	watch = secrets.token_hex(8) if request.args.get('watch') else None
 	token = request.args.get('player_token') or ''
@@ -741,36 +774,33 @@ def events():
 	mark_seen(rid, token)
 
 	def stream():
-		try:
-			yield ': ' + (' ' * 2048) + '\n\nretry: 3000\n\nevent: connected\ndata: ok\n\n'
-			while True:
-				try:
-					yield f'event: state\ndata: {q.get(timeout=10)}\n\n'
-				except queue.Empty:
-					yield ': ping\n\n'
-				mark_seen(rid, token) # at least every 10 seconds while the stream is open
-		finally:
-			mark_seen(rid, token)
-			with SUBSCRIBERS_LOCK:
-				subs = SUBSCRIBERS.get(rid, [])
-				if q in subs:
-					subs.remove(q)
-				if not subs:
-					SUBSCRIBERS.pop(rid, None)
-			if watch:
-				with ROOMS_LOCK:
-					if rid in rooms:
-						rooms[rid]['spectators'].pop(watch, None)
-				notify(rid)
+		yield ': ' + (' ' * 2048) + '\n\nretry: 3000\n\nevent: connected\ndata: ok\n\n'
+		while True:
+			try:
+				yield f'event: state\ndata: {q.get(timeout=10)}\n\n'
+			except queue.Empty:
+				yield ': ping\n\n'
+			mark_seen(rid, token) # at least every 10 seconds while the stream is open
 
 	def release():
+		mark_seen(rid, token)
 		with SUBSCRIBERS_LOCK:
 			STREAMS[ip] -= 1
 			if not STREAMS[ip]:
 				STREAMS.pop(ip)
+			subs = SUBSCRIBERS.get(rid, [])
+			if q in subs:
+				subs.remove(q)
+			if not subs:
+				SUBSCRIBERS.pop(rid, None)
+		if watch:
+			with ROOMS_LOCK:
+				if rid in rooms:
+					rooms[rid]['spectators'].pop(watch, None)
+			notify(rid)
 
 	resp = Response(stream(), mimetype='text/event-stream', headers={'Cache-Control': 'no-cache, no-transform, no-store', 'X-Accel-Buffering': 'no'})
-	resp.call_on_close(release) # runs once however the stream ends, even if the generator never started
+	resp.call_on_close(release) # runs once however the stream ends, even if the generator never started, as with a HEAD request
 	return resp
 
 
@@ -782,6 +812,7 @@ def favicon():
 
 
 @app.route('/join', methods=['POST'])
+@user_first
 @rooms_locked
 def join():
 	'''Take the empty seat in a room, or watch it if full.'''
@@ -856,6 +887,7 @@ def online():
 
 
 @app.route('/quickplay', methods=['POST'])
+@user_first
 @rooms_locked
 def quickplay():
 	'''Join the oldest waiting quick play room with the same settings, or open one.'''

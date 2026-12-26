@@ -49,9 +49,10 @@ def clean(data: dict) -> dict:
 	# Explosions and drops have no agreed rules together, explosions win
 	if out.get('atomic'):
 		out.pop('drops', None)
+	asked       = data.get('swaps') if isinstance(data.get('swaps'), list) else []
 	swaps, used = [], set()
 	for name in SWAPS:
-		if name in (data.get('swaps') or []) and SWAPS[name][1] not in used:
+		if name in asked and SWAPS[name][1] not in used:
 			swaps.append(name)
 			used.add(SWAPS[name][1])
 	if swaps:

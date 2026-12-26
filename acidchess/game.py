@@ -359,6 +359,10 @@ def recon_view(room: dict, color: str) -> dict:
 	white = color == 'w'
 	mine  = pos.copy()
 	mine.board = [q if q is not None and (q == engine.WALL or q.isupper() == white) else None for q in pos.board]
+	# The rest of the FEN would give the enemy away too: castling rights lost, a pawn's double step, a capture or pawn move resetting the count
+	mine.castling = ''.join(c for c in pos.castling if c.isupper() == white)
+	mine.ep       = None
+	mine.halfmove = 0
 	moves = []
 	for m in game['moves']:
 		if m['color'] == color:
