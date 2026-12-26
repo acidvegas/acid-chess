@@ -332,7 +332,8 @@ async function loadActive() {
 async function loadOnline() {
 	const data = await api('/online');
 	if (data.error) return;
-	$('home-online').textContent = data.players ? `${data.players} player${data.players === 1 ? '' : 's'} online in ${data.rooms} game${data.rooms === 1 ? '' : 's'}` : 'No one online right now';
+	$('home-online').classList.toggle('hidden', !data.players);
+	$('home-online').textContent = `${data.players} player${data.players === 1 ? '' : 's'} online in ${data.rooms} game${data.rooms === 1 ? '' : 's'}`;
 }
 
 function openTab(name) {
